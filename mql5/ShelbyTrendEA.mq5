@@ -8,16 +8,17 @@
 //|   3. Asian Breakout   - Asian range, stop orders into London     |
 //|   4. Bollinger Re-entry - candle opens outside, closes inside,   |
 //|                          ONLY in trend direction, NO grid/hedge  |
+//|   5. Mother Bar      - H4 big-candle break, retest, pin bar     |
 //|                                                                  |
 //|  Every position has its own SL and TP. No martingale, no grid,   |
 //|  no averaging down, no lot increase after a loss.                |
 //|                                                                  |
-//|  Magic Numbers: strategy N uses (InpMagic + N). The EA touches   |
-//|  only positions/orders with those magics on its own symbol.      |
+//|  Magic Numbers: strategy N uses (InpMagic + N), N = 1..5. Only   |
+//|  positions/orders with those magics on its own symbol are used.  |
 //+------------------------------------------------------------------+
 #property copyright "ShelbyTrendEA"
-#property version   "2.00"
-#property description "Multi-strategy EA: trend pullback, two candles, Asian breakout, Bollinger re-entry."
+#property version   "2.10"
+#property description "Multi-strategy EA: trend pullback, two candles, Asian breakout, Bollinger re-entry, mother bar."
 #property description "Risk-based lot size from the stop loss. No grid, no martingale."
 
 #include <Trade/Trade.mqh>
@@ -27,11 +28,12 @@
 #define STRAT_TWOC    2
 #define STRAT_ASIA    3
 #define STRAT_BB      4
-#define STRAT_COUNT   4
+#define STRAT_MB      5
+#define STRAT_COUNT   5
 
 //=== Identity
 input group "=== Identity (multi-EA safety) ==="
-input ulong   InpMagic              = 7714020;      // Base Magic (strategies use Base+1..Base+4)
+input ulong   InpMagic              = 7714020;      // Base Magic (strategies use Base+1..Base+5)
 input string  InpTradeComment       = "ShelbyEA";   // Order comment prefix
 
 //=== Strategy switches
@@ -40,6 +42,7 @@ input bool    InpUseTrend           = true;         // 1. Trend Pullback
 input bool    InpUseTwoCandles      = true;         // 2. Two Candles (M30 box, M5-style limit entry)
 input bool    InpUseAsia            = true;         // 3. Asian Range Breakout
 input bool    InpUseBB              = true;         // 4. Bollinger Re-entry (trend-filtered)
+input bool    InpUseMotherBar       = true;         // 5. Mother Bar break & retest (H4)
 
 //=== Shared trend filter
 input group "=== Trend filter (shared) ==="
@@ -86,6 +89,18 @@ input group "=== 4. Bollinger Re-entry ==="
 input int     InpBBPeriod           = 20;           // Bollinger period
 input double  InpBBDeviation        = 2.0;          // Bollinger deviation
 
+//=== 5. Mother Bar
+input group "=== 5. Mother Bar break & retest ==="
+input ENUM_TIMEFRAMES InpMBTF       = PERIOD_H4;    // Mother Bar timeframe
+input int     InpMBLookback         = 12;           // Bars back to search for a mother bar
+input double  InpMBMinATR           = 1.2;          // Mother bar range >= ATR x this
+input double  InpMBRetestATR        = 0.2;          // Retest tolerance beyond mother high/low (x ATR)
+input double  InpMBMinWick          = 0.6;          // Pin bar: rejection wick >= this share of range
+input double  InpMBMaxBody          = 0.35;         // Pin bar: body <= this share of range
+input double  InpMBSLBufferATR      = 0.1;          // SL buffer beyond pin bar (x ATR)
+input double  InpMBRewardRisk       = 3.0;          // Mother Bar take profit R:R
+input bool    InpMBUseTrend         = false;        // Require H1 trend agreement
+
 //=== Exits
 input group "=== Exits (Trend + Bollinger use ATR SL) ==="
 input int     InpATRPeriod          = 14;           // ATR period
@@ -128,8 +143,8 @@ input bool    InpShowPanel          = true;         // Show status panel on char
 CTrade   g_trade;
 int      g_hFastEMA = INVALID_HANDLE, g_hSlowEMA = INVALID_HANDLE, g_hADX = INVALID_HANDLE;
 int      g_hPullEMA = INVALID_HANDLE, g_hRSI = INVALID_HANDLE, g_hATR = INVALID_HANDLE;
-int      g_hATR_RM  = INVALID_HANDLE, g_hBB = INVALID_HANDLE;
-datetime g_lastSignalBar = 0, g_lastRoadmapBar = 0, g_asiaDay = 0;
+int      g_hATR_RM  = INVALID_HANDLE, g_hBB = INVALID_HANDLE, g_hATR_MB = INVALID_HANDLE;
+datetime g_lastSignalBar = 0, g_lastRoadmapBar = 0, g_lastMBBar = 0, g_asiaDay = 0;
 string   g_peakKey   = "";
 bool     g_ddAlerted = false;
 string   g_block     = "";          // reason new trades are blocked (panel)
@@ -151,6 +166,8 @@ int OnInit()
    { Print("Asian hours must satisfy: 0 <= start < end < London end <= 24."); return INIT_PARAMETERS_INCORRECT; }
    if(InpTCRetrace <= 0.0 || InpTCRetrace >= 1.0)
    { Print("Two Candles retrace must be between 0 and 1."); return INIT_PARAMETERS_INCORRECT; }
+   if(InpMBLookback < 4 || InpMBLookback > 100)
+   { Print("Mother Bar lookback must be between 4 and 100."); return INIT_PARAMETERS_INCORRECT; }
    if(InpMaxOpenTrades < 1)
    { Print("Max open trades must be at least 1."); return INIT_PARAMETERS_INCORRECT; }
 
@@ -166,10 +183,11 @@ int OnInit()
    g_hATR     = iATR(_Symbol, InpSignalTF, InpATRPeriod);
    g_hATR_RM  = iATR(_Symbol, InpTCRoadmapTF, InpATRPeriod);
    g_hBB      = iBands(_Symbol, InpSignalTF, InpBBPeriod, 0, InpBBDeviation, PRICE_CLOSE);
+   g_hATR_MB  = iATR(_Symbol, InpMBTF, InpATRPeriod);
 
    if(g_hFastEMA == INVALID_HANDLE || g_hSlowEMA == INVALID_HANDLE || g_hADX == INVALID_HANDLE ||
       g_hPullEMA == INVALID_HANDLE || g_hRSI == INVALID_HANDLE || g_hATR == INVALID_HANDLE ||
-      g_hATR_RM == INVALID_HANDLE || g_hBB == INVALID_HANDLE)
+      g_hATR_RM == INVALID_HANDLE || g_hBB == INVALID_HANDLE || g_hATR_MB == INVALID_HANDLE)
    { Print("Failed to create indicator handles. Error: ", GetLastError()); return INIT_FAILED; }
 
    g_peakKey = "SHELBY_PEAK_" + IntegerToString((long)InpMagic);
@@ -177,7 +195,7 @@ int OnInit()
    if(InpResetPeak || !GlobalVariableCheck(g_peakKey) || GlobalVariableGet(g_peakKey) < eq)
       GlobalVariableSet(g_peakKey, eq);
 
-   PrintFormat("ShelbyEA v2 on %s | Base Magic %I64u | Risk %.2f%% | Max open %d",
+   PrintFormat("ShelbyEA v2.1 on %s | Base Magic %I64u | Risk %.2f%% | Max open %d",
                _Symbol, InpMagic, InpRiskPercent, InpMaxOpenTrades);
    return INIT_SUCCEEDED;
 }
@@ -193,6 +211,7 @@ void OnDeinit(const int reason)
    if(g_hATR     != INVALID_HANDLE) IndicatorRelease(g_hATR);
    if(g_hATR_RM  != INVALID_HANDLE) IndicatorRelease(g_hATR_RM);
    if(g_hBB      != INVALID_HANDLE) IndicatorRelease(g_hBB);
+   if(g_hATR_MB  != INVALID_HANDLE) IndicatorRelease(g_hATR_MB);
    Comment("");
 }
 
@@ -208,6 +227,7 @@ void OnTick()
 
    bool newSignalBar  = IsNewBar(InpSignalTF,    g_lastSignalBar);
    bool newRoadmapBar = IsNewBar(InpTCRoadmapTF, g_lastRoadmapBar);
+   bool newMBBar      = IsNewBar(InpMBTF,        g_lastMBBar);
 
    if(newSignalBar && InpUseAsia && InpAsiaFakeoutExit)
       AsiaFakeoutExit();
@@ -224,6 +244,8 @@ void OnTick()
          CheckBollinger();
       if(newRoadmapBar && InpUseTwoCandles && SessionOK())
          CheckTwoCandles();
+      if(newMBBar && InpUseMotherBar)
+         CheckMotherBar();
    }
 
    if(InpShowPanel)
@@ -263,6 +285,7 @@ string StratName(const int id)
       case STRAT_TWOC:  return "TwoCandles";
       case STRAT_ASIA:  return "Asia";
       case STRAT_BB:    return "Bollinger";
+      case STRAT_MB:    return "MotherBar";
    }
    return "?";
 }
@@ -543,7 +566,7 @@ double CalcLots(const bool isBuy, const double entry, const double sl)
 //+------------------------------------------------------------------+
 //| Order senders                                                    |
 //+------------------------------------------------------------------+
-bool SendMarket(const int stratId, const bool isBuy, const double slDist)
+bool SendMarket(const int stratId, const bool isBuy, const double slDist, const double rr = 0.0)
 {
    MqlTick tick;
    if(!SymbolInfoTick(_Symbol, tick))
@@ -555,7 +578,8 @@ bool SendMarket(const int stratId, const bool isBuy, const double slDist)
 
    double entry = isBuy ? tick.ask : tick.bid;
    double sl    = NormalizeDouble(isBuy ? entry - dist : entry + dist, digits);
-   double tp    = NormalizeDouble(isBuy ? entry + dist * InpRewardRisk : entry - dist * InpRewardRisk, digits);
+   double rrUse = (rr > 0.0) ? rr : InpRewardRisk;
+   double tp    = NormalizeDouble(isBuy ? entry + dist * rrUse : entry - dist * rrUse, digits);
    double lots  = CalcLots(isBuy, entry, sl);
    if(lots <= 0.0)
       return false;
@@ -842,6 +866,101 @@ void CheckBollinger()
 }
 
 //+------------------------------------------------------------------+
+//| STRATEGY 5: Mother Bar break & retest                            |
+//| 1. Mother bar: a big candle (range >= ATR x InpMBMinATR).        |
+//| 2. A later candle CLOSES beyond its high (buy) / low (sell).     |
+//| 3. No close back inside since the break.                         |
+//| 4. Last closed candle retests the level and is a pin bar         |
+//|    (hammer for buy, shooting star for sell) closing outside.     |
+//| Entry at market after the pin bar closes. SL beyond the pin bar. |
+//+------------------------------------------------------------------+
+void CheckMotherBar()
+{
+   if(CountPositions(STRAT_MB) > 0)
+      return;
+
+   double atr;
+   if(!GetValue(g_hATR_MB, 0, 1, atr) || atr <= 0.0)
+      return;
+
+   MqlRates r[];
+   ArraySetAsSeries(r, true);
+   int need = InpMBLookback + 2;
+   if(CopyRates(_Symbol, InpMBTF, 0, need, r) < need)
+      return;
+
+   //--- bar 1 = candidate pin bar (last closed)
+   double range1 = r[1].high - r[1].low;
+   if(range1 <= 0.0)
+      return;
+   double body1      = MathAbs(r[1].close - r[1].open);
+   double lowerWick1 = MathMin(r[1].open, r[1].close) - r[1].low;
+   double upperWick1 = r[1].high - MathMax(r[1].open, r[1].close);
+   bool hammer   = (lowerWick1 >= range1 * InpMBMinWick && body1 <= range1 * InpMBMaxBody);
+   bool shooting = (upperWick1 >= range1 * InpMBMinWick && body1 <= range1 * InpMBMaxBody);
+   if(!hammer && !shooting)
+      return;
+
+   int    trend = InpMBUseTrend ? TrendDir(false) : 0;
+   double tol   = atr * InpMBRetestATR;
+   double buf   = atr * InpMBSLBufferATR;
+
+   //--- most recent mother bar first (index 3+ leaves room for a break bar before the pin bar)
+   for(int m = 3; m <= InpMBLookback; m++)
+   {
+      if(r[m].high - r[m].low < atr * InpMBMinATR)
+         continue;
+      double mh = r[m].high, ml = r[m].low;
+
+      //--- BUY: close above mother high, held above, hammer retests it
+      if(hammer && (!InpMBUseTrend || trend > 0))
+      {
+         int brk = -1;
+         for(int b = m - 1; b >= 2; b--)
+            if(r[b].close > mh) { brk = b; break; }
+         if(brk > 0)
+         {
+            bool held = true;
+            for(int k = brk; k >= 1; k--)
+               if(r[k].close <= mh) { held = false; break; }
+            if(held && r[1].low <= mh + tol)
+            {
+               MqlTick tick;
+               if(!SymbolInfoTick(_Symbol, tick)) return;
+               double sl = MathMin(r[1].low, mh) - buf;
+               if(tick.ask > sl)
+                  SendMarket(STRAT_MB, true, tick.ask - sl, InpMBRewardRisk);
+               return;
+            }
+         }
+      }
+
+      //--- SELL: close below mother low, held below, shooting star retests it
+      if(shooting && (!InpMBUseTrend || trend < 0))
+      {
+         int brk = -1;
+         for(int b = m - 1; b >= 2; b--)
+            if(r[b].close < ml) { brk = b; break; }
+         if(brk > 0)
+         {
+            bool held = true;
+            for(int k = brk; k >= 1; k--)
+               if(r[k].close >= ml) { held = false; break; }
+            if(held && r[1].high >= ml - tol)
+            {
+               MqlTick tick;
+               if(!SymbolInfoTick(_Symbol, tick)) return;
+               double sl = MathMax(r[1].high, ml) + buf;
+               if(sl > tick.bid)
+                  SendMarket(STRAT_MB, false, sl - tick.bid, InpMBRewardRisk);
+               return;
+            }
+         }
+      }
+   }
+}
+
+//+------------------------------------------------------------------+
 //| Pending order housekeeping: OCO, expiry, exposure, news          |
 //+------------------------------------------------------------------+
 void ManagePendings()
@@ -1005,15 +1124,15 @@ void DrawPanel()
    double realized; int entries;
    TodayStats(realized, entries);
    string cur = AccountInfoString(ACCOUNT_CURRENCY);
-   string s = "ShelbyEA v2  |  " + _Symbol + "  |  Base Magic " + IntegerToString((long)InpMagic) + "\n";
+   string s = "ShelbyEA v2.1  |  " + _Symbol + "  |  Base Magic " + IntegerToString((long)InpMagic) + "\n";
    s += StringFormat("Equity: %.2f %s   Today P/L: %.2f   Trades today: %d/%d\n",
                      AccountInfoDouble(ACCOUNT_EQUITY), cur, realized, entries, InpMaxTradesPerDay);
    s += StringFormat("Trend(H1): %s   Open: %d/%d   Pending: %d\n",
                      TrendDir(false) > 0 ? "UP" : (TrendDir(false) < 0 ? "DOWN" : "FLAT"),
                      CountPositions(), InpMaxOpenTrades, CountPendings());
-   s += StringFormat("Strategies: Trend[%s] TwoCandles[%s] Asia[%s] Bollinger[%s]\n",
+   s += StringFormat("Strategies: Trend[%s] TwoCandles[%s] Asia[%s] Bollinger[%s] MotherBar[%s]\n",
                      InpUseTrend ? "on" : "off", InpUseTwoCandles ? "on" : "off",
-                     InpUseAsia ? "on" : "off", InpUseBB ? "on" : "off");
+                     InpUseAsia ? "on" : "off", InpUseBB ? "on" : "off", InpUseMotherBar ? "on" : "off");
    s += "Status: " + (g_block == "" ? "Ready" : "Blocked - " + g_block);
    Comment(s);
 }
